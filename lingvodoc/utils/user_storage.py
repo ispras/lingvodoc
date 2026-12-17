@@ -16,10 +16,17 @@ from urllib.parse import urlsplit
 
 import minio
 
+from minio.definitions import UploadPart
+from minio.helpers import (
+    get_md5_base64digest,
+    get_sha256_hexdigest)
+from minio.xml_marshal import marshal_complete_multipart
+
 
 log = logging.getLogger(__name__)
 
 DEFAULT_USER_STORAGE_BUCKET = 'lingvodoc'
+UPLOAD_PART_SIZE = 5 * 1024 * 1024
 
 
 def get_user_storage_config(settings):
@@ -270,6 +277,95 @@ def sanitize_user_storage_upload_path(path):
     return validate_user_storage_name(path)
 
 
+def read_upload_part(file_obj, size):
+    """
+    Reads exactly ``size`` bytes from stream (unless EOF is reached).
+    """
+
+    chunks = []
+    remaining = size
+
+    while remaining > 0:
+        chunk = file_obj.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+
+    return b''.join(chunks)
+
+
+def upload_multipart(client, bucket, key, file_obj, size, content_type):
+    """
+    Uploads large file using S3 multipart upload.
+
+    Completion response is handled regardless of whether S3 returns ETag in response body
+    (some S3-compatible storages return an empty ETag, which breaks minio's response parser).
+    """
+
+    metadata = {'Content-Type': content_type}
+    upload_id = client._new_multipart_upload(bucket, key, metadata)
+
+    try:
+        uploaded_parts = []
+        part_number = 1
+        remaining = size
+
+        while remaining > 0:
+            current_size = min(UPLOAD_PART_SIZE, remaining)
+            part_data = read_upload_part(file_obj, current_size)
+
+            if len(part_data) != current_size:
+                raise ValueError(
+                    f'Could not read {current_size} bytes of file '
+                    f'(got {len(part_data)}, remaining {remaining}).')
+
+            etag, _ = client._do_put_object(
+                bucket,
+                key,
+                part_data,
+                len(part_data),
+                upload_id,
+                part_number,
+                metadata=metadata)
+
+            uploaded_parts.append(
+                UploadPart(
+                    bucket,
+                    key,
+                    upload_id,
+                    part_number,
+                    etag,
+                    None,
+                    len(part_data)))
+
+            remaining -= current_size
+            part_number += 1
+
+        completion_data = marshal_complete_multipart(uploaded_parts)
+        headers = {
+            'Content-Length': len(completion_data),
+            'Content-Type': 'application/xml',
+            'Content-Md5': get_md5_base64digest(completion_data),
+        }
+
+        client._url_open(
+            'POST',
+            bucket_name=bucket,
+            object_name=key,
+            query={'uploadId': upload_id},
+            headers=headers,
+            body=completion_data,
+            content_sha256=get_sha256_hexdigest(completion_data))
+
+    except Exception:
+        try:
+            client._remove_incomplete_upload(bucket, key, upload_id)
+        except Exception:
+            pass
+        raise
+
+
 def upload_user_storage_file(
         settings, login, filename, file_obj, content_type=None, relative_path=None):
     """
@@ -301,7 +397,10 @@ def upload_user_storage_file(
     if not content_type or not str(content_type).strip():
         content_type = mimetypes.guess_type(name)[0] or 'application/octet-stream'
 
-    client.put_object(bucket, key, file_obj, size, content_type=content_type)
+    if size > UPLOAD_PART_SIZE:
+        upload_multipart(client, bucket, key, file_obj, size, content_type)
+    else:
+        client.put_object(bucket, key, file_obj, size, content_type=content_type)
 
     return name
 
