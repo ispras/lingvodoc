@@ -876,15 +876,11 @@ def main(global_config, **settings):
             'backend:storage' if parser.has_section('backend:storage') else
                 'storage')))
 
-    if parser.has_section('backend:storage.temporary'):
-
-        storage_dict['temporary'] = (
-            dict(parser.items('backend:storage.temporary')))
-
-    elif parser.has_section('storage.temporary'):
-
-        storage_dict['temporary'] = (
-            dict(parser.items('storage.temporary')))
+    for storage_name in ('temporary', 'user'):
+        for section in (f'backend:storage.{storage_name}', f'storage.{storage_name}'):
+            if parser.has_section(section):
+                storage_dict[storage_name] = dict(parser.items(section))
+                break
 
     prefix = (
 
