@@ -186,6 +186,12 @@ def list_user_storage_files(settings, login):
         if key.endswith('/') or getattr(obj, 'is_dir', False):
             continue
 
+        relative_name = key[len(prefix):]
+
+        # Service placeholder file is never shown to user.
+        if relative_name.rsplit('/', 1)[-1] == '.empty':
+            continue
+
         last_modified = obj.last_modified
         if isinstance(last_modified, datetime.datetime):
             if last_modified.tzinfo is None:
@@ -198,7 +204,7 @@ def list_user_storage_files(settings, login):
             last_modified = last_modified.isoformat()
 
         files.append({
-            'name': key[len(prefix):],
+            'name': relative_name,
             'size': int(obj.size or 0),
             'last_modified': last_modified,
             'etag': obj.etag or '',
