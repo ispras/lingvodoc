@@ -10,6 +10,8 @@ import io
 import logging
 import mimetypes
 import os
+import tempfile
+import zipfile
 from urllib.parse import urlsplit
 
 import minio
@@ -164,16 +166,17 @@ def user_storage_exists(settings, login):
 
 def list_user_storage_files(settings, login):
     """
-    Lists files in user's personal folder recursively.
+    Lists files and folders in user's personal folder recursively.
 
     Returns a list of dictionaries with ``name`` (path relative to user's folder), ``size``,
-    ``last_modified`` and ``etag``.
+    ``last_modified``, ``etag`` and ``is_dir``.
     """
 
     client, bucket = get_user_storage_client(settings)
     prefix = user_storage_prefix(login)
 
     files = []
+    folders = set()
 
     for obj in client.list_objects(bucket, prefix=prefix, recursive=True):
 
@@ -182,14 +185,23 @@ def list_user_storage_files(settings, login):
         if not key or not key.startswith(prefix):
             continue
 
-        # Skip folder markers and directory entries.
-        if key.endswith('/') or getattr(obj, 'is_dir', False):
+        relative_key = key[len(prefix):]
+        if not relative_key:
             continue
 
-        relative_name = key[len(prefix):]
+        path_parts = relative_key.rstrip('/').split('/')
+
+        if key.endswith('/') or getattr(obj, 'is_dir', False):
+            for index in range(1, len(path_parts) + 1):
+                if all(path_parts[:index]):
+                    folders.add('/'.join(path_parts[:index]))
+            continue
+
+        for index in range(1, len(path_parts)):
+            folders.add('/'.join(path_parts[:index]))
 
         # Service placeholder file is never shown to user.
-        if relative_name.rsplit('/', 1)[-1] == '.empty':
+        if path_parts[-1] == '.empty':
             continue
 
         last_modified = obj.last_modified
@@ -204,26 +216,75 @@ def list_user_storage_files(settings, login):
             last_modified = last_modified.isoformat()
 
         files.append({
-            'name': relative_name,
+            'name': relative_key,
             'size': int(obj.size or 0),
             'last_modified': last_modified,
             'etag': obj.etag or '',
+            'is_dir': False,
         })
 
-    files.sort(key=lambda file: file['name'])
+    folder_stats = {}
+
+    for file in files:
+        folder_parts = file['name'].split('/')[:-1]
+        for index in range(1, len(folder_parts) + 1):
+            folder_name = '/'.join(folder_parts[:index])
+            stats = folder_stats.setdefault(
+                folder_name, {'size': 0, 'last_modified': None})
+            stats['size'] += file['size']
+            last_modified = file['last_modified']
+            if last_modified and (
+                stats['last_modified'] is None or
+                last_modified > stats['last_modified']):
+                stats['last_modified'] = last_modified
+
+    for folder_name in folders:
+        stats = folder_stats.get(
+            folder_name, {'size': 0, 'last_modified': None})
+        files.append({
+            'name': folder_name,
+            'size': stats['size'],
+            'last_modified': stats['last_modified'],
+            'etag': '',
+            'is_dir': True,
+        })
+
+    files.sort(key=lambda item: item['name'])
 
     return files
 
 
-def upload_user_storage_file(settings, login, filename, file_obj, content_type=None):
+def sanitize_user_storage_upload_path(path):
+    """
+    Validates relative path of uploaded file, preserving nested folders.
+    """
+
+    if not isinstance(path, str) or not path:
+        raise ValueError('File name is required.')
+
+    path = path.replace('\\', '/').strip('/')
+
+    if not path or '\x00' in path:
+        raise ValueError(f'Invalid file path: {path!r}')
+
+    return validate_user_storage_name(path)
+
+
+def upload_user_storage_file(
+        settings, login, filename, file_obj, content_type=None, relative_path=None):
     """
     Uploads file stream into user's personal folder in the bucket.
 
+    If ``relative_path`` is provided, folder structure is preserved.
     Returns uploaded file name (relative to user's folder).
     """
 
-    filename = sanitize_user_storage_filename(filename)
-    key = user_storage_object_key(login, filename)
+    if relative_path is not None:
+        name = sanitize_user_storage_upload_path(relative_path)
+    else:
+        name = sanitize_user_storage_filename(filename)
+
+    key = user_storage_object_key(login, name)
 
     client, bucket = get_user_storage_client(settings)
 
@@ -238,11 +299,50 @@ def upload_user_storage_file(settings, login, filename, file_obj, content_type=N
         size = len(data)
 
     if not content_type or not str(content_type).strip():
-        content_type = mimetypes.guess_type(filename)[0] or 'application/octet-stream'
+        content_type = mimetypes.guess_type(name)[0] or 'application/octet-stream'
 
     client.put_object(bucket, key, file_obj, size, content_type=content_type)
 
-    return filename
+    return name
+
+
+def delete_user_storage_entries(settings, login, names=None, directories=None):
+    """
+    Deletes files and folders (recursively) from user's personal folder in the bucket.
+    """
+
+    names = names or []
+    directories = directories or []
+
+    if not names and not directories:
+        raise ValueError('No files selected.')
+
+    keys = {user_storage_object_key(login, name) for name in names}
+    folder_prefixes = [
+        user_storage_prefix(login) + validate_user_storage_name(name) + '/'
+        for name in directories]
+
+    client, bucket = get_user_storage_client(settings)
+
+    for folder_prefix in folder_prefixes:
+        for obj in client.list_objects(bucket, prefix=folder_prefix, recursive=True):
+            if obj.object_name:
+                keys.add(obj.object_name)
+
+    if not keys:
+        return []
+
+    errors = list(client.remove_objects(bucket, sorted(keys)))
+
+    if errors:
+        error_messages = []
+        for error in errors:
+            object_name = getattr(error, 'object_name', None) or '?'
+            error_message = getattr(error, 'error_message', None) or str(error)
+            error_messages.append(f'{object_name}: {error_message}')
+        raise RuntimeError('; '.join(error_messages))
+
+    return sorted(keys)
 
 
 def delete_user_storage_files(settings, login, names):
@@ -253,21 +353,77 @@ def delete_user_storage_files(settings, login, names):
     if not names:
         raise ValueError('No files selected.')
 
-    keys = [user_storage_object_key(login, name) for name in names]
+    return delete_user_storage_entries(settings, login, names=names)
+
+
+def user_storage_is_folder(settings, login, name):
+    """
+    Checks whether given relative name refers to a folder in user's storage.
+    """
+
+    name = validate_user_storage_name(name)
+    folder_prefix = user_storage_prefix(login) + name + '/'
 
     client, bucket = get_user_storage_client(settings)
 
-    errors = list(client.remove_objects(bucket, keys))
+    for _ in client.list_objects(bucket, prefix=folder_prefix, recursive=True):
+        return True
 
-    if errors:
-        error_messages = []
-        for error in errors:
-            object_name = getattr(error, 'object_name', None) or '?'
-            error_message = getattr(error, 'error_message', None) or str(error)
-            error_messages.append(f'{object_name}: {error_message}')
-        raise RuntimeError('; '.join(error_messages))
+    return False
 
-    return keys
+
+def create_user_storage_folder_zip(settings, login, name):
+    """
+    Creates temporary ZIP archive of folder (recursively) from user's storage.
+
+    Returns open temporary file positioned at the beginning.
+    """
+
+    name = validate_user_storage_name(name)
+    root_prefix = user_storage_prefix(login)
+    folder_prefix = root_prefix + name + '/'
+
+    client, bucket = get_user_storage_client(settings)
+
+    archive_file = tempfile.TemporaryFile()
+
+    try:
+        with zipfile.ZipFile(archive_file, 'w', zipfile.ZIP_DEFLATED) as zip_file:
+            for obj in client.list_objects(bucket, prefix=folder_prefix, recursive=True):
+
+                key = obj.object_name
+
+                if not key or not key.startswith(folder_prefix):
+                    continue
+
+                if key.endswith('/') or getattr(obj, 'is_dir', False):
+                    continue
+
+                if key.rsplit('/', 1)[-1] == '.empty':
+                    continue
+
+                archive_name = key[len(root_prefix):]
+                if not archive_name:
+                    continue
+
+                s3_response = client.get_object(bucket, key)
+
+                try:
+                    with zip_file.open(archive_name, 'w') as archive_entry:
+                        for chunk in s3_response.stream(64 * 1024):
+                            if chunk:
+                                archive_entry.write(chunk)
+                finally:
+                    s3_response.close()
+                    s3_response.release_conn()
+
+        archive_file.seek(0)
+
+    except Exception:
+        archive_file.close()
+        raise
+
+    return archive_file
 
 
 def open_user_storage_file(settings, login, name):

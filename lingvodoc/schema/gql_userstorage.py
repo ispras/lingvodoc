@@ -14,7 +14,7 @@ from lingvodoc.schema.gql_holders import (
     Upload)
 
 from lingvodoc.utils.user_storage import (
-    delete_user_storage_files,
+    delete_user_storage_entries,
     list_user_storage_files,
     upload_user_storage_file,
     user_storage_exists)
@@ -48,6 +48,7 @@ class UserStorageFile(graphene.ObjectType):
     size = BigInt()
     last_modified = graphene.String()
     etag = graphene.String()
+    is_dir = graphene.Boolean()
 
 
 def get_authenticated_user(info):
@@ -173,13 +174,14 @@ class UploadUserStorageFiles(graphene.Mutation):
 
     class Arguments:
         files = graphene.List(Upload)
+        paths = graphene.List(graphene.String)
 
     triumph = graphene.Boolean()
     message = graphene.String()
     uploaded_names = graphene.List(graphene.String)
 
     @staticmethod
-    def mutate(root, info, files=None, **args):
+    def mutate(root, info, files=None, paths=None, **args):
 
         user = require_active_user(info, 'upload')
 
@@ -187,14 +189,19 @@ class UploadUserStorageFiles(graphene.Mutation):
         if not multiparts:
             raise ResponseError(message='Files not found.')
 
+        paths = paths or []
         settings = info.context.request.registry.settings
         uploaded_names = []
         errors = []
 
-        for multipart in multiparts:
+        for index, multipart in enumerate(multiparts):
 
             filename = getattr(multipart, 'filename', None)
             file_obj = getattr(multipart, 'file', None)
+            relative_path = (
+                paths[index]
+                if index < len(paths) and paths[index]
+                else None)
 
             if file_obj is None:
                 errors.append(f'{filename or "file"}: file data not found.')
@@ -208,17 +215,18 @@ class UploadUserStorageFiles(graphene.Mutation):
                     user.login,
                     filename,
                     file_obj,
-                    content_type=content_type)
+                    content_type=content_type,
+                    relative_path=relative_path)
                 uploaded_names.append(uploaded_name)
 
             except ValueError as exception:
-                errors.append(f'{filename}: {exception}')
+                errors.append(f'{relative_path or filename}: {exception}')
 
             except Exception as exception:
                 log.warning(
                     'Failed to upload file %r to user storage for user %s: %s',
-                    filename, user.login, exception)
-                errors.append(f'{filename}: {exception}')
+                    relative_path or filename, user.login, exception)
+                errors.append(f'{relative_path or filename}: {exception}')
 
         if errors:
             return UploadUserStorageFiles(
@@ -249,23 +257,25 @@ class DeleteUserStorageFiles(graphene.Mutation):
 
     class Arguments:
         names = graphene.List(graphene.String, required=True)
+        directories = graphene.List(graphene.String)
 
     triumph = graphene.Boolean()
     message = graphene.String()
 
     @staticmethod
-    def mutate(root, info, names=None, **args):
+    def mutate(root, info, names=None, directories=None, **args):
 
         user = require_active_user(info, 'delete')
 
-        if not names:
+        if not names and not directories:
             raise ResponseError(message='No files selected.')
 
         try:
-            delete_user_storage_files(
+            delete_user_storage_entries(
                 info.context.request.registry.settings,
                 user.login,
-                names)
+                names=names,
+                directories=directories)
 
         except ValueError as exception:
             raise ResponseError(message=str(exception))
@@ -278,4 +288,4 @@ class DeleteUserStorageFiles(graphene.Mutation):
 
         return DeleteUserStorageFiles(
             triumph=True,
-            message=f'Files deleted: {len(names)}.')
+            message=f'Files deleted: {len(names or []) + len(directories or [])}.')
