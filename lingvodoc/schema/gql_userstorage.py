@@ -9,10 +9,14 @@ from lingvodoc.models import (
     DBSession,
     User)
 
-from lingvodoc.schema.gql_holders import ResponseError
+from lingvodoc.schema.gql_holders import (
+    ResponseError,
+    Upload)
 
 from lingvodoc.utils.user_storage import (
+    delete_user_storage_files,
     list_user_storage_files,
+    upload_user_storage_file,
     user_storage_exists)
 
 
@@ -59,6 +63,54 @@ def get_authenticated_user(info):
     return DBSession.query(User).filter_by(id=client.user_id).first()
 
 
+def require_active_user(info, action):
+    """
+    Returns currently authenticated active user or raises ResponseError.
+    """
+
+    user = get_authenticated_user(info)
+    if not user or not user.login:
+        raise ResponseError(message='not authenticated')
+
+    if not user.is_active and user.id != 1:
+        raise ResponseError(
+            message=f'Inactive non-administrator users can\'t {action} files.')
+
+    return user
+
+
+def extract_uploaded_files(info, args=None):
+    """
+    Extracts multipart uploaded files from GraphQL request.
+    """
+
+    request = info.context.request
+    post = getattr(request, 'POST', None)
+    uploaded = []
+
+    if post is not None:
+        file_keys = [
+            field_name for field_name in post.keys()
+            if isinstance(field_name, str) and field_name.isdigit()]
+        file_keys.sort(key=int)
+        uploaded = [post.pop(field_name) for field_name in file_keys]
+
+    if uploaded:
+        return uploaded
+
+    args = args or {}
+
+    files_arg = args.get('files')
+    if files_arg:
+        uploaded = [
+            item for item in files_arg
+            if item is not None and hasattr(item, 'file')]
+        if uploaded:
+            return uploaded
+
+    return []
+
+
 def resolve_has_user_storage(info):
     """
     Checks if personal storage subfolder exists for currently authenticated user.
@@ -101,3 +153,129 @@ def resolve_user_storage(info):
         raise ResponseError(message=f'Failed to list user storage: {exception}')
 
     return [UserStorageFile(**file) for file in files]
+
+
+class UploadUserStorageFiles(graphene.Mutation):
+    """
+    Uploads one or several files from local host into current user's personal folder in S3 bucket.
+
+    To upload a single file, pass a one-element list in ``files``.
+
+    example:
+    mutation uploadUserStorageFiles($files: [Upload]) {
+      upload_user_storage_files(files: $files) {
+        triumph
+        message
+        uploaded_names
+      }
+    }
+    """
+
+    class Arguments:
+        files = graphene.List(Upload)
+
+    triumph = graphene.Boolean()
+    message = graphene.String()
+    uploaded_names = graphene.List(graphene.String)
+
+    @staticmethod
+    def mutate(root, info, files=None, **args):
+
+        user = require_active_user(info, 'upload')
+
+        multiparts = extract_uploaded_files(info, {'files': files})
+        if not multiparts:
+            raise ResponseError(message='Files not found.')
+
+        settings = info.context.request.registry.settings
+        uploaded_names = []
+        errors = []
+
+        for multipart in multiparts:
+
+            filename = getattr(multipart, 'filename', None)
+            file_obj = getattr(multipart, 'file', None)
+
+            if file_obj is None:
+                errors.append(f'{filename or "file"}: file data not found.')
+                continue
+
+            content_type = getattr(multipart, 'type', None)
+
+            try:
+                uploaded_name = upload_user_storage_file(
+                    settings,
+                    user.login,
+                    filename,
+                    file_obj,
+                    content_type=content_type)
+                uploaded_names.append(uploaded_name)
+
+            except ValueError as exception:
+                errors.append(f'{filename}: {exception}')
+
+            except Exception as exception:
+                log.warning(
+                    'Failed to upload file %r to user storage for user %s: %s',
+                    filename, user.login, exception)
+                errors.append(f'{filename}: {exception}')
+
+        if errors:
+            return UploadUserStorageFiles(
+                triumph=False,
+                message=(
+                    f'Uploaded files: {len(uploaded_names)}. '
+                    f'Errors: ' + '; '.join(errors)),
+                uploaded_names=uploaded_names)
+
+        return UploadUserStorageFiles(
+            triumph=True,
+            message=f'Files uploaded: {len(uploaded_names)}.',
+            uploaded_names=uploaded_names)
+
+
+class DeleteUserStorageFiles(graphene.Mutation):
+    """
+    Deletes one or several files from current user's personal folder in S3 bucket.
+
+    example:
+    mutation deleteUserStorageFiles($names: [String]!) {
+      delete_user_storage_files(names: $names) {
+        triumph
+        message
+      }
+    }
+    """
+
+    class Arguments:
+        names = graphene.List(graphene.String, required=True)
+
+    triumph = graphene.Boolean()
+    message = graphene.String()
+
+    @staticmethod
+    def mutate(root, info, names=None, **args):
+
+        user = require_active_user(info, 'delete')
+
+        if not names:
+            raise ResponseError(message='No files selected.')
+
+        try:
+            delete_user_storage_files(
+                info.context.request.registry.settings,
+                user.login,
+                names)
+
+        except ValueError as exception:
+            raise ResponseError(message=str(exception))
+
+        except Exception as exception:
+            log.warning(
+                'Failed to delete files from user storage for user %s: %s',
+                user.login, exception)
+            raise ResponseError(message=f'Failed to delete files: {exception}')
+
+        return DeleteUserStorageFiles(
+            triumph=True,
+            message=f'Files deleted: {len(names)}.')

@@ -849,6 +849,9 @@ def configure_routes(config):
 
     config.add_route(name = "graphql", pattern = "/graphql")
 
+    # Streams a file from current user's personal S3 storage folder.
+    config.add_route(name = 'user_storage_download', pattern = '/user_storage/download')
+
     # Creates copy of a specified dictionary for a specified user.
     config.add_route(name = 'dictionary_copy', pattern = '/dictionary_copy')
 
