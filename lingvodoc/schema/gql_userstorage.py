@@ -15,6 +15,7 @@ from lingvodoc.schema.gql_holders import (
 
 from lingvodoc.utils.user_storage import (
     delete_user_storage_entries,
+    get_user_storage_client,
     list_user_storage_files,
     upload_user_storage_file,
     user_storage_exists)
@@ -194,6 +195,18 @@ class UploadUserStorageFiles(graphene.Mutation):
         uploaded_names = []
         errors = []
 
+        try:
+            client, bucket = get_user_storage_client(settings)
+
+        except Exception as exception:
+            log.warning(
+                'Failed to initialize user storage client for user %s: %s',
+                user.login, exception)
+            return UploadUserStorageFiles(
+                triumph=False,
+                message=f'Errors: {exception}',
+                uploaded_names=[])
+
         for index, multipart in enumerate(multiparts):
 
             filename = getattr(multipart, 'filename', None)
@@ -216,7 +229,9 @@ class UploadUserStorageFiles(graphene.Mutation):
                     filename,
                     file_obj,
                     content_type=content_type,
-                    relative_path=relative_path)
+                    relative_path=relative_path,
+                    client=client,
+                    bucket=bucket)
                 uploaded_names.append(uploaded_name)
 
             except ValueError as exception:
@@ -227,6 +242,13 @@ class UploadUserStorageFiles(graphene.Mutation):
                     'Failed to upload file %r to user storage for user %s: %s',
                     relative_path or filename, user.login, exception)
                 errors.append(f'{relative_path or filename}: {exception}')
+
+            finally:
+                # Release multipart temp file descriptor as soon as the file is stored.
+                try:
+                    file_obj.close()
+                except Exception:
+                    pass
 
         if errors:
             return UploadUserStorageFiles(

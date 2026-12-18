@@ -367,11 +367,13 @@ def upload_multipart(client, bucket, key, file_obj, size, content_type):
 
 
 def upload_user_storage_file(
-        settings, login, filename, file_obj, content_type=None, relative_path=None):
+        settings, login, filename, file_obj, content_type=None, relative_path=None,
+        client=None, bucket=None):
     """
     Uploads file stream into user's personal folder in the bucket.
 
     If ``relative_path`` is provided, folder structure is preserved.
+    Pass an existing ``client``/``bucket`` pair to reuse S3 connections across files.
     Returns uploaded file name (relative to user's folder).
     """
 
@@ -382,7 +384,8 @@ def upload_user_storage_file(
 
     key = user_storage_object_key(login, name)
 
-    client, bucket = get_user_storage_client(settings)
+    if client is None or bucket is None:
+        client, bucket = get_user_storage_client(settings)
 
     try:
         file_obj.seek(0)
