@@ -308,6 +308,13 @@ from lingvodoc.schema.gql_userblobs import (
     DeleteUserBlob,
     UserBlobs)
 
+from lingvodoc.schema.gql_userstorage import (
+    DeleteUserStorageFiles,
+    UploadUserStorageFiles,
+    UserStorageFile,
+    resolve_has_user_storage as resolve_has_user_storage_query,
+    resolve_user_storage as resolve_user_storage_query)
+
 from lingvodoc.schema.gql_userrequest import (
     AcceptUserRequest,
     AddDictionaryToGrant,
@@ -537,6 +544,8 @@ class Query(graphene.ObjectType):
     optimized_translation_search = graphene.List(graphene.String, searchstrings=graphene.List(graphene.String))
     all_locales = graphene.List(ObjectVal)
     user_blobs = graphene.List(UserBlobs, data_type=graphene.List(graphene.String), is_global=graphene.Boolean())
+    user_storage = graphene.List(UserStorageFile)
+    has_user_storage = graphene.Boolean()
     userrequest = graphene.Field(UserRequest, id=graphene.Int())
     userrequests = graphene.List(UserRequest)
     all_basegroups = graphene.List(BaseGroup)
@@ -4060,6 +4069,12 @@ class Query(graphene.ObjectType):
         return lexical_entries_list
 
     # @client_id_check()
+    def resolve_has_user_storage(self, info):
+        return resolve_has_user_storage_query(info)
+
+    def resolve_user_storage(self, info):
+        return resolve_user_storage_query(info)
+
     def resolve_user_blobs(self, info, data_type=None, is_global=None):
         allowed_global_types = ["sociolinguistics", "pdf"]
         client_id = info.context.client_id
@@ -9465,6 +9480,8 @@ class MyMutations(graphene.ObjectType):
     # delete_grant = DeleteGrant.Field()
     create_userblob = CreateUserBlob.Field()
     delete_userblob = DeleteUserBlob.Field()
+    upload_user_storage_files = UploadUserStorageFiles.Field()
+    delete_user_storage_files = DeleteUserStorageFiles.Field()
     create_grant_permission = CreateGrantPermission.Field()
     add_dictionary_to_grant = AddDictionaryToGrant.Field()
     administrate_org = AdministrateOrg.Field()
