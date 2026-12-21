@@ -175,6 +175,33 @@ def user_storage_exists(settings, login):
     return False
 
 
+def list_user_storage_logins(settings):
+    """
+    Returns sorted list of user logins that have personal storage folders in the bucket.
+    """
+
+    client, bucket = get_user_storage_client(settings)
+
+    logins = set()
+
+    for obj in client.list_objects(bucket, recursive=False):
+        name = getattr(obj, 'object_name', None) or ''
+        if not name:
+            continue
+
+        if getattr(obj, 'is_dir', False) or name.endswith('/'):
+            login = name.rstrip('/')
+        elif '/' in name:
+            login = name.split('/', 1)[0]
+        else:
+            continue
+
+        if login and '/' not in login:
+            logins.add(login)
+
+    return sorted(logins)
+
+
 def list_user_storage_files(settings, login):
     """
     Lists files and folders in user's personal folder recursively.

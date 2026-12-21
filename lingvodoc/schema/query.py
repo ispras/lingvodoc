@@ -314,7 +314,8 @@ from lingvodoc.schema.gql_userstorage import (
     UploadUserStorageFiles,
     UserStorageFile,
     resolve_has_user_storage as resolve_has_user_storage_query,
-    resolve_user_storage as resolve_user_storage_query)
+    resolve_user_storage as resolve_user_storage_query,
+    resolve_user_storage_owners as resolve_user_storage_owners_query)
 
 from lingvodoc.schema.gql_userrequest import (
     AcceptUserRequest,
@@ -545,7 +546,8 @@ class Query(graphene.ObjectType):
     optimized_translation_search = graphene.List(graphene.String, searchstrings=graphene.List(graphene.String))
     all_locales = graphene.List(ObjectVal)
     user_blobs = graphene.List(UserBlobs, data_type=graphene.List(graphene.String), is_global=graphene.Boolean())
-    user_storage = graphene.List(UserStorageFile)
+    user_storage = graphene.List(UserStorageFile, login=graphene.String())
+    user_storage_owners = graphene.List(graphene.String)
     has_user_storage = graphene.Boolean()
     userrequest = graphene.Field(UserRequest, id=graphene.Int())
     userrequests = graphene.List(UserRequest)
@@ -4073,8 +4075,11 @@ class Query(graphene.ObjectType):
     def resolve_has_user_storage(self, info):
         return resolve_has_user_storage_query(info)
 
-    def resolve_user_storage(self, info):
-        return resolve_user_storage_query(info)
+    def resolve_user_storage(self, info, login=None):
+        return resolve_user_storage_query(info, login)
+
+    def resolve_user_storage_owners(self, info):
+        return resolve_user_storage_owners_query(info)
 
     def resolve_user_blobs(self, info, data_type=None, is_global=None):
         allowed_global_types = ["sociolinguistics", "pdf"]

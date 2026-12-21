@@ -9,6 +9,7 @@ from minio.error import (
 
 from pyramid.httpexceptions import (
     HTTPBadRequest,
+    HTTPForbidden,
     HTTPInternalServerError,
     HTTPNotFound,
     HTTPUnauthorized)
@@ -127,7 +128,7 @@ def user_storage_public(request):
 
     user = DBSession.query(User).filter_by(id = user_id, login = login).first()
 
-    if user is None or (not user.is_active and user.id != 1):
+    if user is None:
         return HTTPNotFound(json_body={'error': 'File not found.'})
 
     try:
@@ -180,13 +181,29 @@ def user_storage_public(request):
 @view_config(route_name='user_storage_download', renderer='json', request_method='GET')
 def user_storage_download(request):
     """
-    Downloads a file or a ZIP archive of a folder from current user's personal S3 storage folder.
+    Downloads a file or a ZIP archive of a folder from personal S3 storage folder.
+
+    Administrator (user.id == 1) can pass ``login`` to download from another user's storage.
     """
 
     user = get_user_by_client_id(authenticated_userid(request))
 
     if user is None or (not user.is_active and user.id != 1):
         return HTTPUnauthorized(json_body={'error': 'Authentication required.'})
+
+    login = request.params.get('login')
+
+    if login and login != user.login:
+        if user.id != 1:
+            return HTTPForbidden(
+                json_body={'error': 'Not enough permissions to access another user storage.'})
+
+        owner = DBSession.query(User).filter_by(login=login).first()
+        if owner is None or not owner.login:
+            return HTTPNotFound(json_body={'error': 'User not found.'})
+
+    else:
+        owner = user
 
     name = request.params.get('name')
 
@@ -198,38 +215,38 @@ def user_storage_download(request):
     settings = request.registry.settings
 
     try:
-        is_folder = user_storage_is_folder(settings, user.login, name)
+        is_folder = user_storage_is_folder(settings, owner.login, name)
 
     except MinioError as exception:
         log.warning(
             'Failed to access %r in user storage for user %s: %s',
-            name, user.login, exception)
+            name, owner.login, exception)
         return HTTPInternalServerError(
             json_body={'error': f'Failed to download file: {exception}'})
 
     except Exception as exception:
         log.warning(
             'Failed to access %r in user storage for user %s: %s',
-            name, user.login, exception)
+            name, owner.login, exception)
         return HTTPInternalServerError(
             json_body={'error': f'Failed to download file: {exception}'})
 
     if is_folder:
         try:
             archive_file = create_user_storage_folder_zip(
-                settings, user.login, name)
+                settings, owner.login, name)
 
         except MinioError as exception:
             log.warning(
                 'Failed to archive folder %r from user storage for user %s: %s',
-                name, user.login, exception)
+                name, owner.login, exception)
             return HTTPInternalServerError(
                 json_body={'error': f'Failed to download folder: {exception}'})
 
         except Exception as exception:
             log.warning(
                 'Failed to archive folder %r from user storage for user %s: %s',
-                name, user.login, exception)
+                name, owner.login, exception)
             return HTTPInternalServerError(
                 json_body={'error': f'Failed to download folder: {exception}'})
 
@@ -239,7 +256,7 @@ def user_storage_download(request):
     try:
         s3_response, object_stat, _ = open_user_storage_file(
             settings,
-            user.login,
+            owner.login,
             name)
 
     except NoSuchKey:
@@ -248,14 +265,14 @@ def user_storage_download(request):
     except MinioError as exception:
         log.warning(
             'Failed to download file %r from user storage for user %s: %s',
-            name, user.login, exception)
+            name, owner.login, exception)
         return HTTPInternalServerError(
             json_body={'error': f'Failed to download file: {exception}'})
 
     except Exception as exception:
         log.warning(
             'Failed to download file %r from user storage for user %s: %s',
-            name, user.login, exception)
+            name, owner.login, exception)
         return HTTPInternalServerError(
             json_body={'error': f'Failed to download file: {exception}'})
 

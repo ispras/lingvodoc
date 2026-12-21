@@ -19,6 +19,7 @@ from lingvodoc.utils.user_storage import (
     delete_user_storage_entries,
     get_user_storage_client,
     list_user_storage_files,
+    list_user_storage_logins,
     upload_user_storage_file,
     user_storage_exists,
     user_storage_is_folder,
@@ -86,6 +87,27 @@ def require_active_user(info, action):
     return user
 
 
+def get_storage_owner_user(info, user, login=None):
+    """
+    Resolves storage owner for read/download/public link operations.
+
+    Regular users can only access their own storage; administrator (user.id == 1)
+    can access storage of any user by login.
+    """
+
+    if not login or login == user.login:
+        return user
+
+    if user.id != 1:
+        raise ResponseError(message='Not enough permissions to access another user storage.')
+
+    owner = DBSession.query(User).filter_by(login=login).first()
+    if owner is None or not owner.login:
+        raise ResponseError(message=f'User {login!r} not found.')
+
+    return owner
+
+
 def extract_uploaded_files(info, args=None):
     """
     Extracts multipart uploaded files from GraphQL request.
@@ -140,26 +162,61 @@ def resolve_has_user_storage(info):
         return False
 
 
-def resolve_user_storage(info):
+def resolve_user_storage(info, login=None):
     """
-    Returns list of files in personal storage folder of currently authenticated user.
+    Returns list of files in personal storage folder.
+
+    Administrator can pass ``login`` to list storage of another user.
     """
 
     user = get_authenticated_user(info)
     if not user:
         raise ResponseError(message='not authenticated')
 
+    owner = get_storage_owner_user(info, user, login)
+
     try:
         files = list_user_storage_files(
-            info.context.request.registry.settings, user.login)
+            info.context.request.registry.settings, owner.login)
 
     except Exception as exception:
         log.warning(
             'Failed to list user storage for user %s: %s',
-            user.login, exception)
+            owner.login, exception)
         raise ResponseError(message=f'Failed to list user storage: {exception}')
 
     return [UserStorageFile(**file) for file in files]
+
+
+def resolve_user_storage_owners(info):
+    """
+    Returns logins of users that have personal storage folders.
+
+    For administrator returns all storage owners including own login; for other users
+    returns only own login.
+    """
+
+    user = get_authenticated_user(info)
+    if not user or not user.login:
+        raise ResponseError(message='not authenticated')
+
+    if user.id != 1:
+        return [user.login]
+
+    try:
+        logins = list_user_storage_logins(
+            info.context.request.registry.settings)
+
+    except Exception as exception:
+        log.warning(
+            'Failed to list user storage owners for user %s: %s',
+            user.login, exception)
+        raise ResponseError(message=f'Failed to list user storages: {exception}')
+
+    if user.login not in logins:
+        logins = sorted(logins + [user.login])
+
+    return logins
 
 
 class UploadUserStorageFiles(graphene.Mutation):
@@ -333,19 +390,23 @@ class CreateUserStoragePublicLink(graphene.Mutation):
         link
       }
     }
+
+    Administrator can pass ``login`` to create a public link to another user's file.
     """
 
     class Arguments:
         name = graphene.String(required=True)
+        login = graphene.String()
 
     triumph = graphene.Boolean()
     message = graphene.String()
     link = graphene.String()
 
     @staticmethod
-    def mutate(root, info, name=None, **args):
+    def mutate(root, info, name=None, login=None, **args):
 
         user = require_active_user(info, 'create public link for')
+        owner = get_storage_owner_user(info, user, login)
         settings = info.context.request.registry.settings
 
         try:
@@ -354,11 +415,11 @@ class CreateUserStoragePublicLink(graphene.Mutation):
             raise ResponseError(message=str(exception))
 
         try:
-            if user_storage_is_folder(settings, user.login, name):
+            if user_storage_is_folder(settings, owner.login, name):
                 raise ResponseError(message='Cannot create public link for a folder.')
 
             client, bucket = get_user_storage_client(settings)
-            client.stat_object(bucket, user_storage_object_key(user.login, name))
+            client.stat_object(bucket, user_storage_object_key(owner.login, name))
 
         except ResponseError:
             raise
@@ -369,14 +430,14 @@ class CreateUserStoragePublicLink(graphene.Mutation):
         except Exception as exception:
             log.warning(
                 'Failed to check file %r in user storage for user %s: %s',
-                name, user.login, exception)
+                name, owner.login, exception)
             raise ResponseError(message=f'Failed to create public link: {exception}')
 
         try:
             token = create_user_storage_public_token(
                 settings,
-                user.id,
-                user.login,
+                owner.id,
+                owner.login,
                 name)
             link = info.context.request.route_path(
                 'user_storage_public',
@@ -385,7 +446,7 @@ class CreateUserStoragePublicLink(graphene.Mutation):
         except Exception as exception:
             log.warning(
                 'Failed to create public link for file %r for user %s: %s',
-                name, user.login, exception)
+                name, owner.login, exception)
             raise ResponseError(message=f'Failed to create public link: {exception}')
 
         return CreateUserStoragePublicLink(
