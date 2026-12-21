@@ -1,4 +1,5 @@
 import logging
+import mimetypes
 import os
 from urllib.parse import quote
 
@@ -15,9 +16,13 @@ from pyramid.response import Response
 from pyramid.security import authenticated_userid
 from pyramid.view import view_config
 
+from lingvodoc.models import (
+    DBSession,
+    User)
 from lingvodoc.utils.user_storage import (
     create_user_storage_folder_zip,
     open_user_storage_file,
+    parse_user_storage_public_token,
     user_storage_is_folder,
     validate_user_storage_name)
 from lingvodoc.views.v2.utils import get_user_by_client_id
@@ -25,14 +30,27 @@ from lingvodoc.views.v2.utils import get_user_by_client_id
 
 log = logging.getLogger(__name__)
 
+ACTIVE_CONTENT_TYPES = {
+    'application/javascript',
+    'application/x-javascript',
+    'application/xhtml+xml',
+    'application/xml',
+    'image/svg+xml',
+    'text/html',
+    'text/javascript',
+    'text/xml',
+}
 
-def set_content_disposition(response, filename):
+
+def set_content_disposition(response, filename, inline = False):
     ascii_filename = (
         filename.encode('ascii', 'ignore').decode('ascii')
             .replace('"', '').replace('\r', '').replace('\n', '')) or 'file'
 
+    disposition = 'inline' if inline else 'attachment'
+
     response.headers['Content-Disposition'] = (
-        f'attachment; filename="{ascii_filename}"; '
+        f'{disposition}; filename="{ascii_filename}"; '
         f"filename*=UTF-8''{quote(filename, safe='')}")
 
 
@@ -56,6 +74,105 @@ def create_zip_response(archive_file, filename):
         content_type='application/zip')
     response.content_length = archive_size
     set_content_disposition(response, filename)
+
+    return response
+
+
+def create_file_response(s3_response, object_stat, filename, inline = False):
+
+    def file_stream():
+
+        try:
+            for chunk in s3_response.stream(64 * 1024):
+                if chunk:
+                    yield chunk
+        finally:
+            s3_response.close()
+            s3_response.release_conn()
+
+    content_type = (
+        getattr(object_stat, 'content_type', None) or
+        mimetypes.guess_type(filename)[0] or
+        'application/octet-stream')
+
+    response = Response(
+        app_iter=file_stream(),
+        content_type=content_type)
+
+    size = getattr(object_stat, 'size', None)
+    if size is not None:
+        response.content_length = size
+
+    set_content_disposition(response, filename, inline = inline)
+
+    return response
+
+
+@view_config(route_name='user_storage_public', renderer='json', request_method='GET')
+def user_storage_public(request):
+    """
+    Serves a file from user's personal storage by a signed public link.
+
+    By default the file is served inline (for viewing in browser when content type
+    allows it); ``?download=1`` forces downloading as an attachment.
+    """
+
+    settings = request.registry.settings
+    token = request.params.get('token')
+
+    try:
+        user_id, login, name = parse_user_storage_public_token(settings, token)
+    except ValueError as exception:
+        return HTTPBadRequest(json_body={'error': str(exception)})
+
+    user = DBSession.query(User).filter_by(id = user_id, login = login).first()
+
+    if user is None or (not user.is_active and user.id != 1):
+        return HTTPNotFound(json_body={'error': 'File not found.'})
+
+    try:
+        s3_response, object_stat, _ = open_user_storage_file(
+            settings,
+            user.login,
+            name)
+
+    except NoSuchKey:
+        return HTTPNotFound(json_body={'error': 'File not found.'})
+
+    except MinioError as exception:
+        log.warning(
+            'Failed to open public file %r from user storage for user %s: %s',
+            name, user.login, exception)
+        return HTTPInternalServerError(
+            json_body={'error': f'Failed to open file: {exception}'})
+
+    except Exception as exception:
+        log.warning(
+            'Failed to open public file %r from user storage for user %s: %s',
+            name, user.login, exception)
+        return HTTPInternalServerError(
+            json_body={'error': f'Failed to open file: {exception}'})
+
+    filename = os.path.basename(name)
+    content_type = (
+        getattr(object_stat, 'content_type', None) or
+        mimetypes.guess_type(filename)[0] or
+        'application/octet-stream')
+
+    download_param = request.params.get('download')
+    force_download = (
+        download_param is not None and
+        download_param.strip().lower() not in ('0', 'false', 'no', 'off'))
+
+    active_content = content_type.split(';')[0].strip().lower() in ACTIVE_CONTENT_TYPES
+    inline = not force_download and not active_content
+
+    response = create_file_response(
+        s3_response,
+        object_stat,
+        filename,
+        inline = inline)
+    response.headers['X-Content-Type-Options'] = 'nosniff'
 
     return response
 
@@ -142,25 +259,5 @@ def user_storage_download(request):
         return HTTPInternalServerError(
             json_body={'error': f'Failed to download file: {exception}'})
 
-    def file_stream():
-
-        try:
-            for chunk in s3_response.stream(64 * 1024):
-                if chunk:
-                    yield chunk
-        finally:
-            s3_response.close()
-            s3_response.release_conn()
-
     filename = os.path.basename(name)
-    response = Response(
-        app_iter=file_stream(),
-        content_type=getattr(object_stat, 'content_type', None) or 'application/octet-stream')
-
-    size = getattr(object_stat, 'size', None)
-    if size is not None:
-        response.content_length = size
-
-    set_content_disposition(response, filename)
-
-    return response
+    return create_file_response(s3_response, object_stat, filename)

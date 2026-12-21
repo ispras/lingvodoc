@@ -5,8 +5,12 @@ The personal storage bucket (``s3://lingvodoc`` by default) contains a subfolder
 user, named exactly after the user's login (case-sensitive, no lowercasing).
 """
 
+import base64
 import datetime
+import hashlib
+import hmac
 import io
+import json
 import logging
 import mimetypes
 import os
@@ -543,3 +547,95 @@ def open_user_storage_file(settings, login, name):
     response = client.get_object(bucket, key)
 
     return response, object_stat, key
+
+
+def _user_storage_link_secret(settings):
+    secret = settings.get('secret')
+    if not secret:
+        raise ValueError('Application secret is not configured.')
+
+    return str(secret).encode('utf-8')
+
+
+def _base64url_encode(data):
+    return base64.urlsafe_b64encode(data).rstrip(b'=').decode('ascii')
+
+
+def _base64url_decode(value):
+    if not isinstance(value, str) or not value:
+        raise ValueError('Invalid public link.')
+
+    padding = '=' * (-len(value) % 4)
+
+    try:
+        return base64.urlsafe_b64decode(value + padding)
+    except Exception:
+        raise ValueError('Invalid public link.')
+
+
+def create_user_storage_public_token(settings, user_id, login, name):
+    """
+    Creates a signed token for public access to a file from user's personal storage.
+    """
+
+    name = validate_user_storage_name(name)
+
+    payload = json.dumps(
+        {
+            'user_id': int(user_id),
+            'login': login,
+            'name': name },
+        ensure_ascii = False,
+        separators = (',', ':')).encode('utf-8')
+
+    signature = hmac.new(
+        _user_storage_link_secret(settings),
+        payload,
+        hashlib.sha256).digest()
+
+    return f'{_base64url_encode(payload)}.{_base64url_encode(signature)}'
+
+
+def parse_user_storage_public_token(settings, token):
+    """
+    Verifies signed public access token and returns tuple (user_id, login, name).
+    """
+
+    if not isinstance(token, str) or '.' not in token:
+        raise ValueError('Invalid public link.')
+
+    payload_part, signature_part = token.split('.', 1)
+
+    payload = _base64url_decode(payload_part)
+    signature = _base64url_decode(signature_part)
+
+    expected_signature = hmac.new(
+        _user_storage_link_secret(settings),
+        payload,
+        hashlib.sha256).digest()
+
+    if not hmac.compare_digest(signature, expected_signature):
+        raise ValueError('Invalid public link.')
+
+    try:
+        data = json.loads(payload.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        raise ValueError('Invalid public link.')
+
+    if not isinstance(data, dict):
+        raise ValueError('Invalid public link.')
+
+    user_id = data.get('user_id')
+    login = data.get('login')
+    name = data.get('name')
+
+    if (
+        not isinstance(user_id, int) or
+        not isinstance(login, str) or not login or
+        not isinstance(name, str)
+    ):
+        raise ValueError('Invalid public link.')
+
+    validate_user_storage_name(name)
+
+    return user_id, login, name

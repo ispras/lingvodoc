@@ -852,6 +852,9 @@ def configure_routes(config):
     # Streams a file from current user's personal S3 storage folder.
     config.add_route(name = 'user_storage_download', pattern = '/user_storage/download')
 
+    # Serves a file from personal storage by a signed public link.
+    config.add_route(name = 'user_storage_public', pattern = '/user_storage/public')
+
     # Creates copy of a specified dictionary for a specified user.
     config.add_route(name = 'dictionary_copy', pattern = '/dictionary_copy')
 

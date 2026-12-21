@@ -309,6 +309,7 @@ from lingvodoc.schema.gql_userblobs import (
     UserBlobs)
 
 from lingvodoc.schema.gql_userstorage import (
+    CreateUserStoragePublicLink,
     DeleteUserStorageFiles,
     UploadUserStorageFiles,
     UserStorageFile,
@@ -9482,6 +9483,7 @@ class MyMutations(graphene.ObjectType):
     delete_userblob = DeleteUserBlob.Field()
     upload_user_storage_files = UploadUserStorageFiles.Field()
     delete_user_storage_files = DeleteUserStorageFiles.Field()
+    create_user_storage_public_link = CreateUserStoragePublicLink.Field()
     create_grant_permission = CreateGrantPermission.Field()
     add_dictionary_to_grant = AddDictionaryToGrant.Field()
     administrate_org = AdministrateOrg.Field()

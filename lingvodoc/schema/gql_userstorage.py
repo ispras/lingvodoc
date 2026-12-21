@@ -3,6 +3,7 @@ import logging
 import graphene
 from graphene.types import Scalar
 from graphql.language import ast
+from minio.error import NoSuchKey
 
 from lingvodoc.models import (
     Client,
@@ -14,11 +15,15 @@ from lingvodoc.schema.gql_holders import (
     Upload)
 
 from lingvodoc.utils.user_storage import (
+    create_user_storage_public_token,
     delete_user_storage_entries,
     get_user_storage_client,
     list_user_storage_files,
     upload_user_storage_file,
-    user_storage_exists)
+    user_storage_exists,
+    user_storage_is_folder,
+    user_storage_object_key,
+    validate_user_storage_name)
 
 
 log = logging.getLogger(__name__)
@@ -311,3 +316,79 @@ class DeleteUserStorageFiles(graphene.Mutation):
         return DeleteUserStorageFiles(
             triumph=True,
             message=f'Files deleted: {len(names or []) + len(directories or [])}.')
+
+
+class CreateUserStoragePublicLink(graphene.Mutation):
+    """
+    Creates a public link to a file from current user's personal folder in S3 bucket.
+
+    The link doesn't require authentication: opening it serves the file inline for viewing,
+    ``?download=1`` forces downloading as an attachment.
+
+    example:
+    mutation createUserStoragePublicLink($name: String!) {
+      create_user_storage_public_link(name: $name) {
+        triumph
+        message
+        link
+      }
+    }
+    """
+
+    class Arguments:
+        name = graphene.String(required=True)
+
+    triumph = graphene.Boolean()
+    message = graphene.String()
+    link = graphene.String()
+
+    @staticmethod
+    def mutate(root, info, name=None, **args):
+
+        user = require_active_user(info, 'create public link for')
+        settings = info.context.request.registry.settings
+
+        try:
+            validate_user_storage_name(name)
+        except ValueError as exception:
+            raise ResponseError(message=str(exception))
+
+        try:
+            if user_storage_is_folder(settings, user.login, name):
+                raise ResponseError(message='Cannot create public link for a folder.')
+
+            client, bucket = get_user_storage_client(settings)
+            client.stat_object(bucket, user_storage_object_key(user.login, name))
+
+        except ResponseError:
+            raise
+
+        except NoSuchKey:
+            raise ResponseError(message='File not found.')
+
+        except Exception as exception:
+            log.warning(
+                'Failed to check file %r in user storage for user %s: %s',
+                name, user.login, exception)
+            raise ResponseError(message=f'Failed to create public link: {exception}')
+
+        try:
+            token = create_user_storage_public_token(
+                settings,
+                user.id,
+                user.login,
+                name)
+            link = info.context.request.route_path(
+                'user_storage_public',
+                _query={'token': token})
+
+        except Exception as exception:
+            log.warning(
+                'Failed to create public link for file %r for user %s: %s',
+                name, user.login, exception)
+            raise ResponseError(message=f'Failed to create public link: {exception}')
+
+        return CreateUserStoragePublicLink(
+            triumph=True,
+            message=f'Public link created for {name}.',
+            link=link)
