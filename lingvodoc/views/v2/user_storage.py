@@ -12,6 +12,7 @@ from pyramid.httpexceptions import (
     HTTPForbidden,
     HTTPInternalServerError,
     HTTPNotFound,
+    HTTPRequestRangeNotSatisfiable,
     HTTPUnauthorized)
 from pyramid.response import Response
 from pyramid.security import authenticated_userid
@@ -24,6 +25,7 @@ from lingvodoc.utils.user_storage import (
     create_user_storage_folder_zip,
     open_user_storage_file,
     parse_user_storage_public_token,
+    stat_user_storage_file,
     user_storage_is_folder,
     validate_user_storage_name)
 from lingvodoc.views.v2.utils import get_user_by_client_id
@@ -41,6 +43,64 @@ ACTIVE_CONTENT_TYPES = {
     'text/javascript',
     'text/xml',
 }
+
+
+def is_truthy_param(value):
+    return (
+        value is not None and
+        str(value).strip().lower() not in ('0', 'false', 'no', 'off'))
+
+
+def get_file_content_type(object_stat, filename):
+    content_type = getattr(object_stat, 'content_type', None)
+    guessed_type = mimetypes.guess_type(filename)[0]
+
+    base_type = (content_type or '').split(';')[0].strip().lower()
+    if (not content_type or base_type == 'application/octet-stream') and guessed_type:
+        return guessed_type
+
+    return content_type or guessed_type or 'application/octet-stream'
+
+
+def is_inline_content_allowed(content_type):
+    return content_type.split(';')[0].strip().lower() not in ACTIVE_CONTENT_TYPES
+
+
+def get_byte_range(request, size):
+    """
+    Parses the request ``Range`` header for a file of the given size.
+
+    Returns ``None`` if no usable range was requested (serve the whole file),
+    ``False`` if the requested range cannot be satisfied (respond with 416),
+    or a ``(start, end)`` tuple of inclusive byte offsets (respond with 206).
+    """
+
+    if not size or size <= 0:
+        return None
+
+    requested_range = request.range
+
+    if requested_range is None:
+        return None
+
+    byte_range = requested_range.range_for_length(size)
+
+    if byte_range is None:
+        return False
+
+    start, stop = byte_range
+    return start, stop - 1
+
+
+def create_range_not_satisfiable_response(object_stat):
+    response = HTTPRequestRangeNotSatisfiable(
+        json_body={'error': 'Requested range not satisfiable.'})
+    size = getattr(object_stat, 'size', None)
+
+    if size is not None:
+        response.headers['Content-Range'] = f'bytes */{size}'
+
+    return response
 
 
 def set_content_disposition(response, filename, inline = False):
@@ -79,7 +139,7 @@ def create_zip_response(archive_file, filename):
     return response
 
 
-def create_file_response(s3_response, object_stat, filename, inline = False):
+def create_file_response(s3_response, object_stat, filename, inline = False, byte_range = None):
 
     def file_stream():
 
@@ -91,19 +151,25 @@ def create_file_response(s3_response, object_stat, filename, inline = False):
             s3_response.close()
             s3_response.release_conn()
 
-    content_type = (
-        getattr(object_stat, 'content_type', None) or
-        mimetypes.guess_type(filename)[0] or
-        'application/octet-stream')
-
-    response = Response(
-        app_iter=file_stream(),
-        content_type=content_type)
-
+    content_type = get_file_content_type(object_stat, filename)
     size = getattr(object_stat, 'size', None)
-    if size is not None:
-        response.content_length = size
 
+    if byte_range is not None:
+        start, end = byte_range
+        response = Response(
+            app_iter=file_stream(),
+            content_type=content_type,
+            status=206)
+        response.content_length = end - start + 1
+        response.headers['Content-Range'] = f'bytes {start}-{end}/{size}'
+    else:
+        response = Response(
+            app_iter=file_stream(),
+            content_type=content_type)
+        if size is not None:
+            response.content_length = size
+
+    response.headers['Accept-Ranges'] = 'bytes'
     set_content_disposition(response, filename, inline = inline)
 
     return response
@@ -132,10 +198,19 @@ def user_storage_public(request):
         return HTTPNotFound(json_body={'error': 'File not found.'})
 
     try:
-        s3_response, object_stat, _ = open_user_storage_file(
+        object_stat = stat_user_storage_file(settings, user.login, name)
+        byte_range = get_byte_range(request, getattr(object_stat, 'size', None))
+
+        if byte_range is False:
+            return create_range_not_satisfiable_response(object_stat)
+
+        s3_response, _, _ = open_user_storage_file(
             settings,
             user.login,
-            name)
+            name,
+            offset = byte_range[0] if byte_range else None,
+            length = byte_range[1] - byte_range[0] + 1 if byte_range else None,
+            object_stat = object_stat)
 
     except NoSuchKey:
         return HTTPNotFound(json_body={'error': 'File not found.'})
@@ -155,24 +230,17 @@ def user_storage_public(request):
             json_body={'error': f'Failed to open file: {exception}'})
 
     filename = os.path.basename(name)
-    content_type = (
-        getattr(object_stat, 'content_type', None) or
-        mimetypes.guess_type(filename)[0] or
-        'application/octet-stream')
+    content_type = get_file_content_type(object_stat, filename)
 
-    download_param = request.params.get('download')
-    force_download = (
-        download_param is not None and
-        download_param.strip().lower() not in ('0', 'false', 'no', 'off'))
-
-    active_content = content_type.split(';')[0].strip().lower() in ACTIVE_CONTENT_TYPES
-    inline = not force_download and not active_content
+    force_download = is_truthy_param(request.params.get('download'))
+    inline = not force_download and is_inline_content_allowed(content_type)
 
     response = create_file_response(
         s3_response,
         object_stat,
         filename,
-        inline = inline)
+        inline = inline,
+        byte_range = byte_range)
     response.headers['X-Content-Type-Options'] = 'nosniff'
 
     return response
@@ -254,10 +322,19 @@ def user_storage_download(request):
         return create_zip_response(archive_file, f'{archive_name}.zip')
 
     try:
-        s3_response, object_stat, _ = open_user_storage_file(
+        object_stat = stat_user_storage_file(settings, owner.login, name)
+        byte_range = get_byte_range(request, getattr(object_stat, 'size', None))
+
+        if byte_range is False:
+            return create_range_not_satisfiable_response(object_stat)
+
+        s3_response, _, _ = open_user_storage_file(
             settings,
             owner.login,
-            name)
+            name,
+            offset = byte_range[0] if byte_range else None,
+            length = byte_range[1] - byte_range[0] + 1 if byte_range else None,
+            object_stat = object_stat)
 
     except NoSuchKey:
         return HTTPNotFound(json_body={'error': 'File not found.'})
@@ -277,4 +354,21 @@ def user_storage_download(request):
             json_body={'error': f'Failed to download file: {exception}'})
 
     filename = os.path.basename(name)
-    return create_file_response(s3_response, object_stat, filename)
+    content_type = get_file_content_type(object_stat, filename)
+    force_download = is_truthy_param(request.params.get('download'))
+    inline = (
+        is_truthy_param(request.params.get('inline')) and
+        not force_download and
+        is_inline_content_allowed(content_type))
+
+    response = create_file_response(
+        s3_response,
+        object_stat,
+        filename,
+        inline = inline,
+        byte_range = byte_range)
+
+    if inline:
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+
+    return response

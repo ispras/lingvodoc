@@ -559,9 +559,25 @@ def create_user_storage_folder_zip(settings, login, name):
     return archive_file
 
 
-def open_user_storage_file(settings, login, name):
+def stat_user_storage_file(settings, login, name):
+    """
+    Returns S3 object statistics for a file from user's personal storage folder.
+    """
+
+    key = user_storage_object_key(login, name)
+
+    client, bucket = get_user_storage_client(settings)
+
+    return client.stat_object(bucket, key)
+
+
+def open_user_storage_file(settings, login, name, offset = None, length = None, object_stat = None):
     """
     Opens file from user's personal folder in the bucket for reading.
+
+    When ``offset`` and ``length`` are given, only that byte range is fetched
+    (used to serve HTTP Range requests for in-browser media playback/seeking).
+    ``object_stat`` may be passed if it has already been fetched.
 
     Returns tuple (response_stream, object_stat, object_key).
     """
@@ -570,8 +586,13 @@ def open_user_storage_file(settings, login, name):
 
     client, bucket = get_user_storage_client(settings)
 
-    object_stat = client.stat_object(bucket, key)
-    response = client.get_object(bucket, key)
+    if object_stat is None:
+        object_stat = client.stat_object(bucket, key)
+
+    if offset is not None and length is not None:
+        response = client.get_partial_object(bucket, key, offset = offset, length = length)
+    else:
+        response = client.get_object(bucket, key)
 
     return response, object_stat, key
 
