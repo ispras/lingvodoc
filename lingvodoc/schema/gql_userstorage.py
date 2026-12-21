@@ -15,11 +15,14 @@ from lingvodoc.schema.gql_holders import (
     Upload)
 
 from lingvodoc.utils.user_storage import (
-    create_user_storage_public_token,
     delete_user_storage_entries,
+    get_or_create_user_storage_public_link_token,
     get_user_storage_client,
     list_user_storage_files,
     list_user_storage_logins,
+    list_user_storage_public_links,
+    move_user_storage_entries,
+    rename_user_storage_entry,
     upload_user_storage_file,
     user_storage_exists,
     user_storage_is_folder,
@@ -56,6 +59,11 @@ class UserStorageFile(graphene.ObjectType):
     last_modified = graphene.String()
     etag = graphene.String()
     is_dir = graphene.Boolean()
+
+
+class UserStoragePublicLink(graphene.ObjectType):
+    name = graphene.String()
+    link = graphene.String()
 
 
 def get_authenticated_user(info):
@@ -219,6 +227,38 @@ def resolve_user_storage_owners(info):
     return logins
 
 
+def resolve_user_storage_public_links(info, login=None):
+    """
+    Returns recorded public links of user.
+
+    Administrator can pass ``login`` to list public links of another user.
+    """
+
+    user = get_authenticated_user(info)
+    if not user:
+        raise ResponseError(message='not authenticated')
+
+    owner = get_storage_owner_user(info, user, login)
+
+    try:
+        links = list_user_storage_public_links(
+            info.context.request.registry.settings, owner.login)
+
+    except Exception as exception:
+        log.warning(
+            'Failed to list public links for user %s: %s',
+            owner.login, exception)
+        raise ResponseError(message=f'Failed to list public links: {exception}')
+
+    return [
+        UserStoragePublicLink(
+            name=entry['name'],
+            link=info.context.request.route_path(
+                'user_storage_public',
+                _query={'token': entry['token']}))
+        for entry in links]
+
+
 class UploadUserStorageFiles(graphene.Mutation):
     """
     Uploads one or several files from local host into current user's personal folder in S3 bucket.
@@ -375,6 +415,143 @@ class DeleteUserStorageFiles(graphene.Mutation):
             message=f'Files deleted: {len(names or []) + len(directories or [])}.')
 
 
+class RenameUserStorageEntry(graphene.Mutation):
+    """
+    Renames a file or folder in current user's personal folder in S3 bucket.
+
+    ``is_dir`` lets the client specify whether the entry is a folder; when omitted
+    the entry type is detected automatically.
+
+    example:
+    mutation renameUserStorageEntry($name: String!, $new_name: String!) {
+      rename_user_storage_entry(name: $name, new_name: $new_name) {
+        triumph
+        message
+        new_name
+      }
+    }
+    """
+
+    class Arguments:
+        name = graphene.String(required=True)
+        new_name = graphene.String(required=True)
+        is_dir = graphene.Boolean()
+
+    triumph = graphene.Boolean()
+    message = graphene.String()
+    new_name = graphene.String()
+
+    @staticmethod
+    def mutate(root, info, name=None, new_name=None, is_dir=None, **args):
+
+        user = require_active_user(info, 'rename')
+
+        try:
+            renamed = rename_user_storage_entry(
+                info.context.request.registry.settings,
+                user.login,
+                name,
+                new_name,
+                is_dir=is_dir)
+
+        except ValueError as exception:
+            raise ResponseError(message=str(exception))
+
+        except Exception as exception:
+            log.warning(
+                'Failed to rename %r to %r in user storage for user %s: %s',
+                name, new_name, user.login, exception)
+            raise ResponseError(message=f'Failed to rename file: {exception}')
+
+        return RenameUserStorageEntry(
+            triumph=True,
+            message=f'Renamed {name} to {renamed}.',
+            new_name=renamed)
+
+
+class MoveUserStorageEntries(graphene.Mutation):
+    """
+    Moves files and folders into a folder of current user's personal storage.
+
+    Missing target folder and its nested folders are created implicitly.
+    Names nested inside selected folders are skipped to avoid double moves.
+
+    example:
+    mutation moveUserStorageEntries(
+        $names: [String]!, $directories: [String], $target_dir: String!,
+        $reassign_public_links: Boolean) {
+      move_user_storage_entries(
+          names: $names, directories: $directories, target_dir: $target_dir,
+          reassign_public_links: $reassign_public_links) {
+        triumph
+        message
+        moved_names
+        reassigned_links {
+          name
+          link
+        }
+      }
+    }
+    """
+
+    class Arguments:
+        names = graphene.List(graphene.String, required=True)
+        directories = graphene.List(graphene.String)
+        target_dir = graphene.String(required=True)
+        reassign_public_links = graphene.Boolean()
+
+    triumph = graphene.Boolean()
+    message = graphene.String()
+    moved_names = graphene.List(graphene.String)
+    reassigned_links = graphene.List(UserStoragePublicLink)
+
+    @staticmethod
+    def mutate(
+            root, info, names=None, directories=None, target_dir=None,
+            reassign_public_links=None, **args):
+
+        user = require_active_user(info, 'move')
+
+        try:
+            moved, reassigned = move_user_storage_entries(
+                info.context.request.registry.settings,
+                user.login,
+                names=names,
+                directories=directories,
+                target_dir=target_dir,
+                reassign_public_links=bool(reassign_public_links))
+
+        except ValueError as exception:
+            raise ResponseError(message=str(exception))
+
+        except Exception as exception:
+            log.warning(
+                'Failed to move files %r, %r in user storage for user %s: %s',
+                names, directories, user.login, exception)
+            raise ResponseError(message=f'Failed to move files: {exception}')
+
+        moved_names = [new_name for _, new_name in moved]
+        message = (
+            f'Files moved: {len(moved_names)}.'
+            if moved_names else
+            'No files moved.')
+
+        if reassigned:
+            message += f' Public links reassigned: {len(reassigned)}.'
+
+        return MoveUserStorageEntries(
+            triumph=True,
+            message=message,
+            moved_names=moved_names,
+            reassigned_links=[
+                UserStoragePublicLink(
+                    name=new_name,
+                    link=info.context.request.route_path(
+                        'user_storage_public',
+                        _query={'token': token}))
+                for token, _, new_name in reassigned])
+
+
 class CreateUserStoragePublicLink(graphene.Mutation):
     """
     Creates a public link to a file from current user's personal folder in S3 bucket.
@@ -434,7 +611,7 @@ class CreateUserStoragePublicLink(graphene.Mutation):
             raise ResponseError(message=f'Failed to create public link: {exception}')
 
         try:
-            token = create_user_storage_public_token(
+            token, created = get_or_create_user_storage_public_link_token(
                 settings,
                 owner.id,
                 owner.login,
@@ -451,5 +628,8 @@ class CreateUserStoragePublicLink(graphene.Mutation):
 
         return CreateUserStoragePublicLink(
             triumph=True,
-            message=f'Public link created for {name}.',
+            message=(
+                f'Public link created for {name}.'
+                if created else
+                f'Public link already exists for {name}.'),
             link=link)

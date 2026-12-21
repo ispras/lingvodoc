@@ -311,11 +311,15 @@ from lingvodoc.schema.gql_userblobs import (
 from lingvodoc.schema.gql_userstorage import (
     CreateUserStoragePublicLink,
     DeleteUserStorageFiles,
+    MoveUserStorageEntries,
+    RenameUserStorageEntry,
     UploadUserStorageFiles,
     UserStorageFile,
+    UserStoragePublicLink,
     resolve_has_user_storage as resolve_has_user_storage_query,
     resolve_user_storage as resolve_user_storage_query,
-    resolve_user_storage_owners as resolve_user_storage_owners_query)
+    resolve_user_storage_owners as resolve_user_storage_owners_query,
+    resolve_user_storage_public_links as resolve_user_storage_public_links_query)
 
 from lingvodoc.schema.gql_userrequest import (
     AcceptUserRequest,
@@ -548,6 +552,7 @@ class Query(graphene.ObjectType):
     user_blobs = graphene.List(UserBlobs, data_type=graphene.List(graphene.String), is_global=graphene.Boolean())
     user_storage = graphene.List(UserStorageFile, login=graphene.String())
     user_storage_owners = graphene.List(graphene.String)
+    user_storage_public_links = graphene.List(UserStoragePublicLink, login=graphene.String())
     has_user_storage = graphene.Boolean()
     userrequest = graphene.Field(UserRequest, id=graphene.Int())
     userrequests = graphene.List(UserRequest)
@@ -4080,6 +4085,9 @@ class Query(graphene.ObjectType):
 
     def resolve_user_storage_owners(self, info):
         return resolve_user_storage_owners_query(info)
+
+    def resolve_user_storage_public_links(self, info, login=None):
+        return resolve_user_storage_public_links_query(info, login)
 
     def resolve_user_blobs(self, info, data_type=None, is_global=None):
         allowed_global_types = ["sociolinguistics", "pdf"]
@@ -9488,6 +9496,8 @@ class MyMutations(graphene.ObjectType):
     delete_userblob = DeleteUserBlob.Field()
     upload_user_storage_files = UploadUserStorageFiles.Field()
     delete_user_storage_files = DeleteUserStorageFiles.Field()
+    rename_user_storage_entry = RenameUserStorageEntry.Field()
+    move_user_storage_entries = MoveUserStorageEntries.Field()
     create_user_storage_public_link = CreateUserStoragePublicLink.Field()
     create_grant_permission = CreateGrantPermission.Field()
     add_dictionary_to_grant = AddDictionaryToGrant.Field()

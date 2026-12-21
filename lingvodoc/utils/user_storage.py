@@ -16,10 +16,11 @@ import mimetypes
 import os
 import tempfile
 import zipfile
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import minio
 
+from minio.error import NoSuchKey
 from minio.definitions import UploadPart
 from minio.helpers import (
     get_md5_base64digest,
@@ -31,6 +32,7 @@ log = logging.getLogger(__name__)
 
 DEFAULT_USER_STORAGE_BUCKET = 'lingvodoc'
 UPLOAD_PART_SIZE = 5 * 1024 * 1024
+PUBLIC_LINKS_MANIFEST_PREFIX = '.lingvodoc_user_storage_public_links/'
 
 
 def get_user_storage_config(settings):
@@ -197,6 +199,8 @@ def list_user_storage_logins(settings):
             continue
 
         if login and '/' not in login:
+            if login == PUBLIC_LINKS_MANIFEST_PREFIX.rstrip('/'):
+                continue
             logins.add(login)
 
     return sorted(logins)
@@ -439,20 +443,68 @@ def upload_user_storage_file(
     return name
 
 
+def _user_storage_prefix_exists(client, bucket, prefix):
+    """
+    Checks whether there is at least one object under the given key prefix.
+    """
+
+    for _ in client.list_objects(bucket, prefix=prefix, recursive=True):
+        return True
+
+    return False
+
+
+def _user_storage_object_exists(client, bucket, key):
+    """
+    Checks whether an object with the given key exists in the bucket.
+    """
+
+    try:
+        client.stat_object(bucket, key)
+        return True
+    except NoSuchKey:
+        return False
+
+
+def _remove_user_storage_keys(client, bucket, keys):
+    """
+    Removes the given object keys from the bucket, raising an error if any removal fails.
+    """
+
+    unique_keys = sorted(set(keys))
+    if not unique_keys:
+        return []
+
+    errors = list(client.remove_objects(bucket, unique_keys))
+
+    if errors:
+        error_messages = []
+        for error in errors:
+            object_name = getattr(error, 'object_name', None) or '?'
+            error_message = getattr(error, 'error_message', None) or str(error)
+            error_messages.append(f'{object_name}: {error_message}')
+        raise RuntimeError('; '.join(error_messages))
+
+    return unique_keys
+
+
 def delete_user_storage_entries(settings, login, names=None, directories=None):
     """
     Deletes files and folders (recursively) from user's personal folder in the bucket.
+
+    Recorded public links pointing to deleted files (or files inside deleted folders)
+    are removed from the public links manifest.
     """
 
-    names = names or []
-    directories = directories or []
+    names = [validate_user_storage_name(name) for name in (names or [])]
+    directories = [validate_user_storage_name(name) for name in (directories or [])]
 
     if not names and not directories:
         raise ValueError('No files selected.')
 
     keys = {user_storage_object_key(login, name) for name in names}
     folder_prefixes = [
-        user_storage_prefix(login) + validate_user_storage_name(name) + '/'
+        user_storage_prefix(login) + name + '/'
         for name in directories]
 
     client, bucket = get_user_storage_client(settings)
@@ -465,17 +517,306 @@ def delete_user_storage_entries(settings, login, names=None, directories=None):
     if not keys:
         return []
 
-    errors = list(client.remove_objects(bucket, sorted(keys)))
+    original_public_links = _load_user_storage_public_links(client, bucket, login)
+    updated_public_links = {
+        token: link_name
+        for token, link_name in original_public_links.items()
+        if link_name not in names and not any(
+            link_name == directory or link_name.startswith(directory + '/')
+            for directory in directories)}
 
-    if errors:
-        error_messages = []
-        for error in errors:
-            object_name = getattr(error, 'object_name', None) or '?'
-            error_message = getattr(error, 'error_message', None) or str(error)
-            error_messages.append(f'{object_name}: {error_message}')
-        raise RuntimeError('; '.join(error_messages))
+    manifest_saved = False
 
-    return sorted(keys)
+    if len(updated_public_links) != len(original_public_links):
+        try:
+            _save_user_storage_public_links(client, bucket, login, updated_public_links)
+            manifest_saved = True
+        except Exception as exception:
+            raise ValueError(
+                f'Cannot delete public links for selected files: {exception}')
+
+    try:
+        return _remove_user_storage_keys(client, bucket, keys)
+    except Exception:
+        if manifest_saved:
+            try:
+                _save_user_storage_public_links(client, bucket, login, original_public_links)
+            except Exception as exception:
+                log.warning(
+                    'Failed to restore public links manifest for user %s: %s',
+                    login, exception)
+        raise
+
+
+def rename_user_storage_entry(
+        settings, login, name, new_name, is_dir=None, reassign_public_links=True):
+    """
+    Renames a file or folder (recursively) in user's personal folder in the bucket.
+
+    ``name`` and ``new_name`` are paths relative to the user's storage folder.
+    Folder contents are copied to the new prefix and then removed from the old one.
+    When ``reassign_public_links`` is true, recorded public links pointing to the
+    renamed file or folder contents are reassigned to the new path.
+    Returns the new relative name.
+    """
+
+    validate_user_storage_name(name)
+    validate_user_storage_name(new_name)
+
+    if name == new_name:
+        raise ValueError('New name is the same as the current name.')
+
+    client, bucket = get_user_storage_client(settings)
+
+    old_key = user_storage_object_key(login, name)
+    new_key = user_storage_object_key(login, new_name)
+    old_prefix = old_key + '/'
+    new_prefix = new_key + '/'
+
+    if is_dir is None:
+        is_dir = _user_storage_prefix_exists(client, bucket, old_prefix)
+
+    if is_dir:
+        if new_name.startswith(name + '/'):
+            raise ValueError('Cannot move a folder into itself.')
+
+        objects = [
+            obj.object_name
+            for obj in client.list_objects(bucket, prefix=old_prefix, recursive=True)
+            if obj.object_name and obj.object_name.startswith(old_prefix)]
+
+        if not objects:
+            raise ValueError('Folder not found.')
+
+        if (_user_storage_object_exists(client, bucket, new_key) or
+                _user_storage_prefix_exists(client, bucket, new_prefix)):
+            raise ValueError('A file or folder with the new name already exists.')
+
+        copy_pairs = [
+            (source_key, new_prefix + source_key[len(old_prefix):])
+            for source_key in objects]
+
+    else:
+        if not _user_storage_object_exists(client, bucket, old_key):
+            raise ValueError('File not found.')
+
+        if (_user_storage_object_exists(client, bucket, new_key) or
+                _user_storage_prefix_exists(client, bucket, new_prefix)):
+            raise ValueError('A file or folder with the new name already exists.')
+
+        copy_pairs = [(old_key, new_key)]
+
+    original_public_links = None
+    manifest_saved = False
+
+    if reassign_public_links:
+        try:
+            original_public_links = _load_user_storage_public_links(client, bucket, login)
+        except Exception as exception:
+            raise ValueError(
+                f'Cannot check public links for renamed entry: {exception}')
+
+        updated_public_links = dict(original_public_links)
+        has_affected_links = False
+
+        if is_dir:
+            prefix = name + '/'
+            for token, link_name in original_public_links.items():
+                if link_name.startswith(prefix):
+                    updated_public_links[token] = new_name + link_name[len(name):]
+                    has_affected_links = True
+        else:
+            for token, link_name in original_public_links.items():
+                if link_name == name:
+                    updated_public_links[token] = new_name
+                    has_affected_links = True
+
+        if has_affected_links:
+            try:
+                _save_user_storage_public_links(
+                    client, bucket, login, updated_public_links)
+                manifest_saved = True
+            except Exception as exception:
+                raise ValueError(
+                    f'Cannot reassign public links for {name!r}: {exception}')
+
+    copied_keys = []
+
+    try:
+        for source_key, destination_key in copy_pairs:
+            client.copy_object(
+                bucket,
+                destination_key,
+                f'/{bucket}/{source_key}')
+            copied_keys.append(destination_key)
+    except Exception:
+        try:
+            _remove_user_storage_keys(client, bucket, copied_keys)
+        except Exception:
+            pass
+        if manifest_saved:
+            try:
+                _save_user_storage_public_links(
+                    client, bucket, login, original_public_links)
+            except Exception as exception:
+                log.warning(
+                    'Failed to restore public links manifest for user %s: %s',
+                    login, exception)
+        raise
+
+    _remove_user_storage_keys(
+        client, bucket, [source_key for source_key, _ in copy_pairs])
+
+    return new_name
+
+
+def move_user_storage_entries(
+        settings, login, names=None, directories=None, target_dir='',
+        reassign_public_links=False):
+    """
+    Moves files and folders into ``target_dir`` of user's personal folder.
+
+    ``names`` and ``directories`` are paths relative to the user's storage folder.
+    ``target_dir`` is a relative folder path; an empty string means the storage root.
+    Missing target folders are created implicitly (S3 key prefixes).
+    Entries nested inside selected folders are skipped to avoid double moves.
+    When ``reassign_public_links`` is true, recorded public links pointing to moved
+    files are reassigned to the new paths before the files are moved.
+    Returns tuple (moved, reassigned_links), where ``moved`` is a list of
+    (old_name, new_name) tuples and ``reassigned_links`` is a list of
+    (token, old_name, new_name) tuples.
+    """
+
+    names = [validate_user_storage_name(name) for name in (names or [])]
+    directories = [validate_user_storage_name(name) for name in (directories or [])]
+
+    if not names and not directories:
+        raise ValueError('No files selected.')
+
+    target_dir = (target_dir or '').strip().strip('/')
+    if target_dir:
+        validate_user_storage_name(target_dir)
+
+    selected_directories = sorted(set(directories))
+
+    def is_inside_selected_directory(name):
+        return any(
+            name != folder and name.startswith(folder + '/')
+            for folder in selected_directories)
+
+    names = sorted({
+        name for name in names
+        if not is_inside_selected_directory(name) and name not in selected_directories})
+    directories = sorted({
+        directory for directory in directories
+        if not is_inside_selected_directory(directory)})
+
+    moves = []
+
+    for name, is_dir in (
+            [(name, False) for name in names] +
+            [(directory, True) for directory in directories]):
+
+        base_name = name.rsplit('/', 1)[-1]
+        new_name = f'{target_dir}/{base_name}' if target_dir else base_name
+
+        if new_name != name:
+            moves.append((name, new_name, is_dir))
+
+    if not moves:
+        return [], []
+
+    client, bucket = get_user_storage_client(settings)
+    destinations = set()
+
+    for old_name, new_name, is_dir in moves:
+
+        if new_name in destinations:
+            raise ValueError(f'Destination name conflicts: {new_name!r}.')
+        destinations.add(new_name)
+
+        if is_dir and new_name.startswith(old_name + '/'):
+            raise ValueError('Cannot move a folder into itself.')
+
+        old_key = user_storage_object_key(login, old_name)
+        new_key = user_storage_object_key(login, new_name)
+        new_prefix = new_key + '/'
+
+        if is_dir:
+            if not _user_storage_prefix_exists(client, bucket, old_key + '/'):
+                raise ValueError(f'Folder not found: {old_name!r}.')
+        elif not _user_storage_object_exists(client, bucket, old_key):
+            raise ValueError(f'File not found: {old_name!r}.')
+
+        if (_user_storage_object_exists(client, bucket, new_key) or
+                _user_storage_prefix_exists(client, bucket, new_prefix)):
+            raise ValueError(f'A file or folder already exists: {new_name!r}.')
+
+    reassigned = []
+    original_public_links = None
+    manifest_saved = False
+
+    if reassign_public_links:
+        try:
+            original_public_links = _load_user_storage_public_links(client, bucket, login)
+        except Exception as exception:
+            raise ValueError(
+                f'Cannot check public links for moved files: {exception}')
+
+        updated_public_links = dict(original_public_links)
+
+        for old_name, new_name, is_dir in moves:
+            if is_dir:
+                prefix = old_name + '/'
+                for token, link_name in original_public_links.items():
+                    if link_name.startswith(prefix):
+                        updated_name = new_name + link_name[len(old_name):]
+                        updated_public_links[token] = updated_name
+                        reassigned.append((token, link_name, updated_name))
+            else:
+                for token, link_name in original_public_links.items():
+                    if link_name == old_name:
+                        updated_public_links[token] = new_name
+                        reassigned.append((token, link_name, new_name))
+
+        if reassigned:
+            try:
+                _save_user_storage_public_links(
+                    client, bucket, login, updated_public_links)
+                manifest_saved = True
+            except Exception as exception:
+                affected = ', '.join(sorted({old for _, old, _ in reassigned}))
+                raise ValueError(
+                    f'Cannot reassign public links for files: {affected}. {exception}')
+
+    moved = []
+
+    try:
+        for old_name, new_name, is_dir in moves:
+            rename_user_storage_entry(
+                settings, login, old_name, new_name, is_dir=is_dir,
+                reassign_public_links=False)
+            moved.append((old_name, new_name))
+
+    except Exception:
+        for old_name, new_name in reversed(moved):
+            try:
+                rename_user_storage_entry(
+                    settings, login, new_name, old_name,
+                    reassign_public_links=False)
+            except Exception:
+                pass
+        if manifest_saved:
+            try:
+                _save_user_storage_public_links(
+                    client, bucket, login, original_public_links)
+            except Exception as exception:
+                log.warning(
+                    'Failed to restore public links manifest for user %s: %s',
+                    login, exception)
+        raise
+
+    return moved, reassigned
 
 
 def delete_user_storage_files(settings, login, names):
@@ -619,6 +960,138 @@ def _base64url_decode(value):
         return base64.urlsafe_b64decode(value + padding)
     except Exception:
         raise ValueError('Invalid public link.')
+
+
+def _public_links_manifest_key(login):
+    return PUBLIC_LINKS_MANIFEST_PREFIX + quote(login, safe='') + '.json'
+
+
+def _load_user_storage_public_links(client, bucket, login):
+    """
+    Loads token -> file name mapping of recorded public links for user.
+    """
+
+    key = _public_links_manifest_key(login)
+
+    try:
+        response = client.get_object(bucket, key)
+    except NoSuchKey:
+        return {}
+
+    try:
+        chunks = []
+        for chunk in response.stream(64 * 1024):
+            if chunk:
+                chunks.append(chunk)
+    finally:
+        response.close()
+        response.release_conn()
+
+    try:
+        data = json.loads(b''.join(chunks).decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        raise ValueError('Invalid public links manifest.')
+
+    links = data.get('links') if isinstance(data, dict) else None
+    if not isinstance(links, dict):
+        raise ValueError('Invalid public links manifest.')
+
+    return {
+        token: name
+        for token, name in links.items()
+        if isinstance(token, str) and isinstance(name, str) and name}
+
+
+def _save_user_storage_public_links(client, bucket, login, links):
+    """
+    Saves token -> file name mapping of recorded public links for user.
+    """
+
+    data = json.dumps(
+        {'links': links},
+        ensure_ascii = False,
+        sort_keys = True,
+        separators = (',', ':')).encode('utf-8')
+
+    client.put_object(
+        bucket,
+        _public_links_manifest_key(login),
+        io.BytesIO(data),
+        len(data),
+        content_type = 'application/json')
+
+
+def save_user_storage_public_link(settings, login, token, name):
+    """
+    Records a created public link token in user's public links manifest.
+    """
+
+    client, bucket = get_user_storage_client(settings)
+    links = _load_user_storage_public_links(client, bucket, login)
+    links[token] = name
+    _save_user_storage_public_links(client, bucket, login, links)
+
+
+def find_user_storage_public_link_token(settings, login, name):
+    """
+    Returns an existing public link token for the file, or None if there is none.
+    """
+
+    client, bucket = get_user_storage_client(settings)
+    links = _load_user_storage_public_links(client, bucket, login)
+
+    tokens = sorted(
+        token for token, link_name in links.items()
+        if link_name == name)
+
+    return tokens[0] if tokens else None
+
+
+def get_or_create_user_storage_public_link_token(settings, user_id, login, name):
+    """
+    Returns existing public link token for the file, or creates and records a new one.
+
+    Returns tuple (token, created).
+    """
+
+    token = find_user_storage_public_link_token(settings, login, name)
+
+    if token is not None:
+        return token, False
+
+    token = create_user_storage_public_token(settings, user_id, login, name)
+    save_user_storage_public_link(settings, login, token, name)
+
+    return token, True
+
+
+def list_user_storage_public_links(settings, login):
+    """
+    Returns recorded public links of user as list of {'token', 'name'} dictionaries.
+    """
+
+    client, bucket = get_user_storage_client(settings)
+    links = _load_user_storage_public_links(client, bucket, login)
+
+    return [
+        {'token': token, 'name': name}
+        for token, name in sorted(links.items(), key=lambda item: (item[1], item[0]))]
+
+
+def resolve_user_storage_public_link(settings, login, token):
+    """
+    Returns current file name for a public link token, or None if failed.
+    """
+
+    try:
+        client, bucket = get_user_storage_client(settings)
+        links = _load_user_storage_public_links(client, bucket, login)
+    except Exception as exception:
+        log.warning(
+            'Failed to load public links of user %s: %s', login, exception)
+        return None
+
+    return links.get(token)
 
 
 def create_user_storage_public_token(settings, user_id, login, name):

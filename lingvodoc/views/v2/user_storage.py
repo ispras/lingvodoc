@@ -25,6 +25,7 @@ from lingvodoc.utils.user_storage import (
     create_user_storage_folder_zip,
     open_user_storage_file,
     parse_user_storage_public_token,
+    resolve_user_storage_public_link,
     stat_user_storage_file,
     user_storage_is_folder,
     validate_user_storage_name)
@@ -151,7 +152,14 @@ def create_file_response(s3_response, object_stat, filename, inline = False, byt
             s3_response.close()
             s3_response.release_conn()
 
-    content_type = get_file_content_type(object_stat, filename)
+    # For downloads use a non-renderable MIME type: Firefox ignores the
+    # attachment disposition (and the download attribute) for PDFs and opens
+    # them in a new tab, even for application/octet-stream; application/x-download
+    # forces saving the file in Firefox while Chrome still downloads it normally.
+    content_type = (
+        get_file_content_type(object_stat, filename)
+        if inline else
+        'application/x-download')
     size = getattr(object_stat, 'size', None)
 
     if byte_range is not None:
@@ -196,6 +204,10 @@ def user_storage_public(request):
 
     if user is None:
         return HTTPNotFound(json_body={'error': 'File not found.'})
+
+    resolved_name = resolve_user_storage_public_link(settings, user.login, token)
+    if resolved_name:
+        name = resolved_name
 
     try:
         object_stat = stat_user_storage_file(settings, user.login, name)
