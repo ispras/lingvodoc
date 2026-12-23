@@ -34,6 +34,12 @@ DEFAULT_USER_STORAGE_BUCKET = 'lingvodoc'
 UPLOAD_PART_SIZE = 5 * 1024 * 1024
 PUBLIC_LINKS_MANIFEST_PREFIX = '.lingvodoc_user_storage_public_links/'
 
+# Speech recognition datasets in one user's storage are readable by every authenticated
+# user, but only the language subfolders of the datasets root are shared.
+SHARED_ASR_STORAGE_LOGIN = 'a.aleksanyan'
+SHARED_ASR_STORAGE_ROOT = 'asr-datasets'
+SHARED_ASR_STORAGE_FOLDERS = ('armenian', 'georgian', 'sakha')
+
 
 def get_user_storage_config(settings):
     """
@@ -134,6 +140,26 @@ def validate_user_storage_name(name):
         raise ValueError(f'Invalid file name: {name!r}')
 
     return name
+
+
+def is_shared_asr_storage_name(login, name):
+    """
+    Checks whether a path belongs to the speech recognition datasets shared with all users.
+    """
+
+    if login != SHARED_ASR_STORAGE_LOGIN:
+        return False
+
+    try:
+        validate_user_storage_name(name)
+    except ValueError:
+        return False
+
+    parts = name.split('/')
+    return (
+        len(parts) >= 2 and
+        parts[0] == SHARED_ASR_STORAGE_ROOT and
+        parts[1] in SHARED_ASR_STORAGE_FOLDERS)
 
 
 def sanitize_user_storage_filename(filename):

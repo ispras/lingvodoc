@@ -22,7 +22,9 @@ from lingvodoc.models import (
     DBSession,
     User)
 from lingvodoc.utils.user_storage import (
+    SHARED_ASR_STORAGE_LOGIN,
     create_user_storage_folder_zip,
+    is_shared_asr_storage_name,
     open_user_storage_file,
     parse_user_storage_public_token,
     resolve_user_storage_public_link,
@@ -272,11 +274,15 @@ def user_storage_download(request):
         return HTTPUnauthorized(json_body={'error': 'Authentication required.'})
 
     login = request.params.get('login')
+    shared_storage_only = False
 
     if login and login != user.login:
         if user.id != 1:
-            return HTTPForbidden(
-                json_body={'error': 'Not enough permissions to access another user storage.'})
+            if login != SHARED_ASR_STORAGE_LOGIN:
+                return HTTPForbidden(
+                    json_body={'error': 'Not enough permissions to access another user storage.'})
+
+            shared_storage_only = True
 
         owner = DBSession.query(User).filter_by(login=login).first()
         if owner is None or not owner.login:
@@ -291,6 +297,10 @@ def user_storage_download(request):
         validate_user_storage_name(name)
     except ValueError as exception:
         return HTTPBadRequest(json_body={'error': str(exception)})
+
+    if shared_storage_only and not is_shared_asr_storage_name(owner.login, name):
+        return HTTPForbidden(
+            json_body={'error': 'Not enough permissions to access this user storage path.'})
 
     settings = request.registry.settings
 

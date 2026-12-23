@@ -15,9 +15,11 @@ from lingvodoc.schema.gql_holders import (
     Upload)
 
 from lingvodoc.utils.user_storage import (
+    SHARED_ASR_STORAGE_LOGIN,
     delete_user_storage_entries,
     get_or_create_user_storage_public_link_token,
     get_user_storage_client,
+    is_shared_asr_storage_name,
     list_user_storage_files,
     list_user_storage_logins,
     list_user_storage_public_links,
@@ -95,18 +97,19 @@ def require_active_user(info, action):
     return user
 
 
-def get_storage_owner_user(info, user, login=None):
+def get_storage_owner_user(info, user, login=None, allow_shared=False):
     """
     Resolves storage owner for read/download/public link operations.
 
-    Regular users can only access their own storage; administrator (user.id == 1)
+    Regular users can only access their own storage, and (when ``allow_shared`` is set)
+    the shared speech recognition datasets storage; administrator (user.id == 1)
     can access storage of any user by login.
     """
 
     if not login or login == user.login:
         return user
 
-    if user.id != 1:
+    if user.id != 1 and not (allow_shared and login == SHARED_ASR_STORAGE_LOGIN):
         raise ResponseError(message='Not enough permissions to access another user storage.')
 
     owner = DBSession.query(User).filter_by(login=login).first()
@@ -174,14 +177,15 @@ def resolve_user_storage(info, login=None):
     """
     Returns list of files in personal storage folder.
 
-    Administrator can pass ``login`` to list storage of another user.
+    Administrator can pass ``login`` to list storage of another user. Any authenticated
+    user can list the shared speech recognition datasets subfolders.
     """
 
     user = get_authenticated_user(info)
     if not user:
         raise ResponseError(message='not authenticated')
 
-    owner = get_storage_owner_user(info, user, login)
+    owner = get_storage_owner_user(info, user, login, allow_shared=True)
 
     try:
         files = list_user_storage_files(
@@ -192,6 +196,11 @@ def resolve_user_storage(info, login=None):
             'Failed to list user storage for user %s: %s',
             owner.login, exception)
         raise ResponseError(message=f'Failed to list user storage: {exception}')
+
+    if owner.id != user.id and user.id != 1:
+        files = [
+            file for file in files
+            if is_shared_asr_storage_name(owner.login, file.get('name'))]
 
     return [UserStorageFile(**file) for file in files]
 
