@@ -2137,12 +2137,18 @@ class Query(graphene.ObjectType):
                       and_(dbField.translation_gist_object_id == dbTranslationGist.object_id,
                            dbField.translation_gist_client_id == dbTranslationGist.client_id)) \
                 .join(dbTranslationGist.translationatom)
-            sound_field = data_type_query.filter(dbTranslationAtom.locale_id == ENGLISH_LOCALE,
-                                                 dbTranslationAtom.content == 'Sound').one()  # todo: a way to find this fields if wwe cannot use one
-            markup_field = data_type_query.filter(dbTranslationAtom.locale_id == ENGLISH_LOCALE,
-                                                  dbTranslationAtom.content == 'Markup').one()
-            comment_field = data_type_query.filter(dbTranslationAtom.locale_id == ENGLISH_LOCALE,
-                                                    dbTranslationAtom.content == 'Comment').one()
+            sound_field = data_type_query.filter(dbField.marked_for_deletion == False,
+                                                 dbTranslationAtom.locale_id == ENGLISH_LOCALE,
+                                                 dbTranslationAtom.content == 'Sound').order_by(
+                                                    dbField.client_id, dbField.object_id).first()
+            markup_field = data_type_query.filter(dbField.marked_for_deletion == False,
+                                                  dbTranslationAtom.locale_id == ENGLISH_LOCALE,
+                                                  dbTranslationAtom.content == 'Markup').order_by(
+                                                    dbField.client_id, dbField.object_id).first()
+            comment_field = data_type_query.filter(dbField.marked_for_deletion == False,
+                                                    dbTranslationAtom.locale_id == ENGLISH_LOCALE,
+                                                    dbTranslationAtom.content == 'Comment').order_by(
+                                                    dbField.client_id, dbField.object_id).first()
             sound_field =view_field_from_object(request=request, field=sound_field)
             markup_field = view_field_from_object(request=request, field=markup_field)
             comment_field = view_field_from_object(request=request, field=comment_field)
